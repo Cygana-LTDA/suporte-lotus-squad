@@ -1,0 +1,75 @@
+name: montar
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: montar
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      ASPIA: C:\asp
+      VCPKG_DEFAULT_BINARY_CACHE: C:\vcpkg-cache
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Baixar o Aspia na versao certa
+        id: aspia
+        shell: pwsh
+        run: |
+          $tag, $commit = (Get-Content versao-aspia.txt -Raw).Trim() -split '\s+'
+          git config --global core.longpaths true
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git clone --quiet --depth 1 --branch $tag https://github.com/dchapyshev/aspia.git $env:ASPIA
+          if ($LASTEXITCODE) { exit 1 }
+          $real = git -C $env:ASPIA rev-parse HEAD
+          if ($real -ne $commit) { Write-Error "O Aspia $tag mudou: esperava $commit e veio $real"; exit 1 }
+          git -C $env:ASPIA submodule update --init --depth 1
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          "versao=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
+          "vcpkg=$(git -C "$env:ASPIA\vcpkg4aspia" rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+
+      - name: Aplicar a marca da Lotus
+        run: python marca/aplicar.py $env:ASPIA
+
+      - name: Recuperar as bibliotecas ja compiladas
+        uses: actions/cache/restore@v6
+        with:
+          path: C:\vcpkg-cache
+          key: bibliotecas-${{ steps.aspia.outputs.vcpkg }}-${{ github.run_id }}
+          restore-keys: |
+            bibliotecas-${{ steps.aspia.outputs.vcpkg }}-
+            bibliotecas-
+
+      - name: Compilar e gerar o instalador
+        shell: cmd
+        run: montar\montar.cmd %ASPIA% ${{ steps.aspia.outputs.versao }} %GITHUB_WORKSPACE%\saida
+
+      - name: Guardar as bibliotecas compiladas
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: C:\vcpkg-cache
+          key: bibliotecas-${{ steps.aspia.outputs.vcpkg }}-${{ github.run_id }}
+
+      - name: Conferencia do arquivo
+        shell: pwsh
+        run: Get-FileHash saida\*.msi -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Tee-Object saida\sha256.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: suporte-lotus-squad-${{ steps.aspia.outputs.versao }}
+          path: saida/*
+          if-no-files-found: error
+          retention-days: 14
